@@ -135,14 +135,16 @@ def test_ring_key_outside_pinned_set_is_rejected(world):
                    ring=ring, signer_secret=None)
     # re-sign as attacker at position 0
     member = world["keys"]["members"][2]
-    from trust.prover import key_image_for
-    ki = key_image_for(member["secret"], member["public_key"]).hex()
+    from trust.prover import key_image_for, order_binding
     mf = copy.deepcopy(proof["message_fields"])
+    ki = key_image_for(member["secret"], member["public_key"],
+                       order_binding(mf)).hex()
     mf["key_image"] = ki
     proof["message_fields"] = mf
     proof["key_image"] = ki
     proof["ring"] = ring
-    sig = sign(bound_message(mf), [bytes.fromhex(pk) for pk in ring], 0, attacker_sk)
+    sig = sign(bound_message(mf), [bytes.fromhex(pk) for pk in ring], 0,
+               attacker_sk, image_domain=order_binding(mf))
     proof["c_0"] = sig.c0.hex()
     proof["s"] = [r.hex() for r in sig.responses]
     ok, reason, _ = verify_order_proof(proof=proof, policy=world["policy"],
@@ -285,16 +287,21 @@ def test_same_proof_twice_for_one_order_is_already_proven(world):
     assert second[0] is False and second[1] == R_ALREADY_PROVEN
 
 
-def test_key_image_is_deterministic_and_scoped_per_order(world):
-    """Same key -> same image; same image on a DIFFERENT order is fine."""
+def test_key_image_is_per_order_not_per_key(world):
+    """CORRECTED: the image is per (key, order), not per key.
+
+    This test used to assert ``proof_a["key_image"] == proof_b["key_image"]``
+    for two DIFFERENT orders and call that "deterministic per key". That was the
+    linkability defect written down as a requirement: identical images across
+    orders let a public observer count a member's orders. The image is now
+    I = x_s * H(order_binding, P_s), so the two differ and each still verifies.
+    """
     reset_gates()
-    member = world["keys"]["members"][2]
     order_a = _order(order_id="order-A")
     order_b = _order(order_id="order-B")
     proof_a = _proof(world, order_a, member_index=2)
     proof_b = _proof(world, order_b, member_index=2)
-    assert proof_a["key_image"] == proof_b["key_image"]  # deterministic per key
-    print(f"\nkey image (member 2, two orders): {proof_a['key_image']}")
+    assert proof_a["key_image"] != proof_b["key_image"]
 
     a = verify_order_proof(proof=proof_a, policy=world["policy"],
                            expected_order=order_a)
@@ -323,13 +330,17 @@ def test_non_member_attack_must_fail(world):
     # Build the proof signed by the attacker at position 0.
     set_doc = world["set_doc"]
     set_hash = set_content_hash(set_doc)
-    from trust.prover import key_image_for, build_message_fields
-    # attacker's key image is over its own key
-    ki = key_image_for(attacker_sk.hex(), attacker_pk.hex()).hex()
+    from trust.prover import key_image_for, build_message_fields, order_binding
     mf = build_message_fields(expected_order=order, policy=world["policy"],
                               set_doc=set_doc, set_hash=set_hash,
-                              expiry=int(time.time()) + 3600, key_image_hex=ki)
-    sig = sign(bound_message(mf), [bytes.fromhex(pk) for pk in ring], 0, attacker_sk)
+                              expiry=int(time.time()) + 3600,
+                              key_image_hex="00" * 33)
+    # attacker's key image is over its own key, in THIS order's domain
+    ki = key_image_for(attacker_sk.hex(), attacker_pk.hex(),
+                       order_binding(mf)).hex()
+    mf["key_image"] = ki
+    sig = sign(bound_message(mf), [bytes.fromhex(pk) for pk in ring], 0,
+               attacker_sk, image_domain=order_binding(mf))
     proof = {
         "c_0": sig.c0.hex(),
         "s": [r.hex() for r in sig.responses],

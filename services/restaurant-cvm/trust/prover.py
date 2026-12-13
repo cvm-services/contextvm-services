@@ -23,6 +23,10 @@ except ImportError:  # direct / script import path
 
 _MESSAGE_DOMAIN = b"restaurant-cvm/order/v1"
 
+# Domain tag for the key-image derivation. Distinct from _MESSAGE_DOMAIN so the
+# image domain can never collide with the signed message.
+_IMAGE_DOMAIN = b"restaurant-cvm/order/v1/key-image"
+
 # Canonical field order for the bound message. Both prover and verifier build
 # ``message_fields`` in this order, then hash identically — a change here breaks
 # every proof, which is the point.
@@ -37,15 +41,37 @@ _FIELD_ORDER = [
 ]
 
 
-def key_image_for(secret_hex: str, public_key_hex: str) -> bytes:
-    """I = x_s * H(P_s) — deterministic per key, the LSAG link."""
+def order_binding(message_fields: dict) -> bytes:
+    """The order-binding bytes the key image is derived from.
+
+    Every field the message commits to EXCEPT the key image itself. Deriving the
+    image from the full message would be circular (the message binds the image),
+    and deriving it from the key alone is linkable across orders. This is the
+    middle: it changes per order, so images are unlinkable, and it commits to
+    amount / verifier / set / expiry, so an image cannot be transplanted.
+    """
+    h = hashlib.sha256()
+    h.update(_IMAGE_DOMAIN)
+    for f in _FIELD_ORDER:
+        if f == "key_image":
+            continue
+        v = str(message_fields[f]).encode("utf-8")
+        h.update(len(v).to_bytes(4, "big") + v)
+    return h.digest()
+
+
+def key_image_for(secret_hex: str, public_key_hex: str,
+                  binding: bytes) -> bytes:
+    """I = x_s * H(binding, P_s) — per-order, not per-key.
+
+    ``binding`` is ``order_binding(message_fields)``. The same signer on two
+    orders therefore yields two different images and a public observer cannot
+    count a member's orders (ADR-0001 D10).
+    """
     x_s = scalar_from_bytes(bytes.fromhex(secret_hex))
     p_s = bytes.fromhex(public_key_hex)
-    h = point_from_bytes(p_s)
-    # H(P_s) via the same hash-to-curve the signer uses is computed inside sign();
-    # here we reproduce it directly so the prover can report the image up front.
     from .lsag import hash_to_curve  # local import keeps this helper opt-in
-    hp = hash_to_curve(p_s)
+    hp = hash_to_curve(binding + p_s)
     return point_to_bytes(point_mul(point_from_bytes(hp), x_s))
 
 
@@ -94,7 +120,20 @@ def build_proof(*, member_secret_hex: str, member_public_key_hex: str,
     ring = [bytes.fromhex(pk) for pk in ring_hex]
     signer_index = ring_hex.index(member_public_key_hex)
 
-    key_image = key_image_for(member_secret_hex, member_public_key_hex)
+    # Two-step: the image depends on the order binding, and the message then
+    # commits to the image. Build the fields with a placeholder, derive the
+    # binding (which ignores the image), derive the image, then rebuild the
+    # fields with the real image and sign that.
+    placeholder = build_message_fields(
+        expected_order=expected_order,
+        policy=policy,
+        set_doc=set_doc,
+        set_hash=set_hash,
+        expiry=expiry,
+        key_image_hex="00" * 33,
+    )
+    binding = order_binding(placeholder)
+    key_image = key_image_for(member_secret_hex, member_public_key_hex, binding)
     key_image_hex = key_image.hex()
 
     message_fields = build_message_fields(
@@ -108,7 +147,7 @@ def build_proof(*, member_secret_hex: str, member_public_key_hex: str,
     message = bound_message(message_fields)
 
     secret = bytes.fromhex(member_secret_hex)
-    sig = sign(message, ring, signer_index, secret)
+    sig = sign(message, ring, signer_index, secret, image_domain=binding)
 
     return {
         "c_0": sig.c0.hex(),
