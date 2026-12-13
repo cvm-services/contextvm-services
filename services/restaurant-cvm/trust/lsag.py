@@ -9,6 +9,10 @@ byte-for-byte port of the fleet's tested TypeScript implementation
 (``mcp-cashu-exchange/packages/plugin-trust-ring/src/lsag.ts``) via the tested
 Electrum Python port (``trust_vendor/lsag.py``).
 
+Key image:       I = x_s * H(m, P_s) — domain-separated by the signed message,
+                 so the SAME signer yields a DIFFERENT image per order and
+                 proofs are not linkable across orders (see ADR-0001 D10).
+
 What it proves:   a holder of one ring key endorsed exactly this message.
 What it does NOT: which member; that the key is not stolen/hot; that the signer
 is still listed now (only as of the pinned set version).
@@ -86,8 +90,13 @@ def _link_challenge(message: bytes, c: int, r: int, p_i: bytes, h_i: bytes, key_
     return hash_to_scalar([message, point_to_bytes(z1), point_to_bytes(z2)])
 
 
-def sign(message: bytes, ring: Sequence[bytes], signer_index: int, secret_key: bytes) -> LSAGSignature:
+def sign(message: bytes, ring: Sequence[bytes], signer_index: int, secret_key: bytes,
+         image_domain: bytes | None = None) -> LSAGSignature:
     """Sign ``message`` as the ring member at ``signer_index``.
+
+    The hash-to-curve is DOMAIN-SEPARATED BY THE MESSAGE: ``H(m, P_i)``, so the
+    key image ``I = x_s * H(m, P_s)`` differs per order. The same signer signing
+    two orders produces two unlinkable images; dedup keys on (order, image).
 
     If ``secret_key`` does not match ``ring[signer_index]`` the signature simply
     fails verification (it does not raise) — callers need that to build
@@ -102,7 +111,12 @@ def sign(message: bytes, ring: Sequence[bytes], signer_index: int, secret_key: b
     s = signer_index
     x_s = scalar_from_bytes(secret_key)
 
-    h = [hash_to_curve(pk) for pk in ring]
+    # The hash-to-curve domain is the ORDER BINDING, not the full signed
+    # message: the full message commits to the key image, so deriving the image
+    # from it would be circular. image_domain carries every order-binding field
+    # and therefore still differs per order.
+    domain = message if image_domain is None else image_domain
+    h = [hash_to_curve(domain + pk) for pk in ring]
     key_image = point_to_bytes(point_mul(point_from_bytes(h[s]), x_s))
 
     responses = [random_scalar() for _ in range(n)]
@@ -131,7 +145,8 @@ def sign(message: bytes, ring: Sequence[bytes], signer_index: int, secret_key: b
     )
 
 
-def verify(message: bytes, ring: Sequence[bytes], sig: LSAGSignature) -> bool:
+def verify(message: bytes, ring: Sequence[bytes], sig: LSAGSignature,
+           image_domain: bytes | None = None) -> bool:
     """Re-walk the ring; accept iff the hash chain closes at c_0."""
     n = len(ring)
     if n == 0 or len(sig.responses) != n:
@@ -139,11 +154,12 @@ def verify(message: bytes, ring: Sequence[bytes], sig: LSAGSignature) -> bool:
     if not is_valid_point(sig.key_image):
         return False
 
+    domain = message if image_domain is None else image_domain
     h: list = []
     for pk in ring:
         if not is_valid_point(pk):
             return False
-        h.append(hash_to_curve(pk))
+        h.append(hash_to_curve(domain + pk))
 
     c0 = scalar_from_bytes(sig.c0)
     c = c0

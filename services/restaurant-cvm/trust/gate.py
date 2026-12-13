@@ -21,11 +21,11 @@ from typing import Optional
 
 try:
     from .lsag import LSAGSignature, verify as lsag_verify
-    from .prover import bound_message
+    from .prover import bound_message, order_binding
     from .trustset import check_freshness, set_content_hash
 except ImportError:  # direct / script import path
     from lsag import LSAGSignature, verify as lsag_verify  # type: ignore
-    from prover import bound_message  # type: ignore
+    from prover import bound_message, order_binding  # type: ignore
     from trustset import check_freshness, set_content_hash  # type: ignore
 
 # Stable reason strings (part of the interface — S4a and the UI depend on these).
@@ -189,8 +189,14 @@ def verify_order_proof_impl(*, proof: Optional[dict], policy: dict,
         if str(got_fields.get(f)) != str(expected_fields.get(f)):
             return False, R_ORDER_MISMATCH, {}
 
-    # 6. LSAG signature verifies over the ring
+    # 6. LSAG signature verifies over the ring.
+    #
+    # The key image is derived from the ORDER BINDING (the message fields minus
+    # the image), so the same member yields a different image per order and
+    # proofs are not linkable across orders (ADR-0001 D10). The binding is
+    # rebuilt from the verifier's OWN expected_fields, never from the proof.
     message = bound_message(expected_fields)
+    binding = order_binding(expected_fields)
     try:
         sig = LSAGSignature(
             key_image=bytes.fromhex(proof["key_image"]),
@@ -200,7 +206,7 @@ def verify_order_proof_impl(*, proof: Optional[dict], policy: dict,
     except Exception:
         return False, R_BAD_SIGNATURE, {}
     ring_bytes = [bytes.fromhex(pk) for pk in ring]
-    if not lsag_verify(message, ring_bytes, sig):
+    if not lsag_verify(message, ring_bytes, sig, image_domain=binding):
         return False, R_BAD_SIGNATURE, {}
 
     # 7. key image seen-set scoped per order (one proof per member per order)
